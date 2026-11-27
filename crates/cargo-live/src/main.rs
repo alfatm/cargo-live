@@ -1,4 +1,5 @@
 mod config;
+mod install;
 mod output;
 mod remote;
 mod ssh;
@@ -25,6 +26,8 @@ pub fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
+const COMMANDS: &str = "supported commands: run, check, login, logout, install-shim, uninstall-shim, install-vscode-shim, uninstall-vscode-shim, help";
+
 const SKIP_COMPAT_ENV: &str = "CARGO_LIVE_SKIP_COMPAT_CHECK";
 
 fn main() -> ExitCode {
@@ -43,11 +46,12 @@ fn main_impl() -> Result<i32> {
     let shim = Path::new(&invoked_as).file_name() == Some(OsStr::new("cargo"));
     let mut args: Vec<OsString> = args.collect();
     let mut cwd = env::current_dir()?.canonicalize()?;
-    let cargo = real_cargo()?;
+    let cargo;
     let mut found_config = None;
     let mut toolchain = None;
 
     if shim {
+        cargo = real_cargo()?;
         let Some(invocation) = parse_shim_args(&args).filter(|i| i.args[0] == "run") else {
             return passthrough(&cargo, &args);
         };
@@ -83,15 +87,25 @@ fn main_impl() -> Result<i32> {
             println!("cargo-live {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
+        let rest = &args[1..];
+        match args[0].to_str() {
+            Some("run" | "check") => {}
+            Some("login") => return login(&cwd, rest),
+            Some("logout") => return logout(rest),
+            Some("install-shim") => return install::install_shim(rest),
+            Some("uninstall-shim") => return install::uninstall_shim(rest),
+            Some("install-vscode-shim") => {
+                return install::install_vscode_shim(&workspace_root(&cwd)?, rest)
+            }
+            Some("uninstall-vscode-shim") => {
+                return install::uninstall_vscode_shim(&workspace_root(&cwd)?, rest)
+            }
+            _ => return Err(error(format!("unknown command; {COMMANDS}")).into()),
+        }
+        cargo = real_cargo()?;
     }
 
     let command = args.remove(0);
-    match command.to_str() {
-        Some("run" | "check") => {}
-        Some("login") => return login(&cwd, &args),
-        Some("logout") => return logout(&args),
-        _ => return Err(error("supported commands: run, check, login, logout, help").into()),
-    }
     let is_run = command == "run";
     let (config_root, config) = match found_config {
         Some(found) => found,
@@ -352,11 +366,21 @@ fn print_help() {
          Usage:\n  cargo live run [CARGO OPTIONS] [-- PROGRAM OPTIONS]\n  \
          cargo live check [CARGO OPTIONS]\n  \
          cargo live login <host[:port]>   (reads the token from stdin)\n  \
-         cargo live logout <host[:port]>\n\n\
+         cargo live logout <host[:port]>\n  \
+         cargo live install-shim          (cargo run builds remotely, via a PATH shim)\n  \
+         cargo live uninstall-shim\n  \
+         cargo live install-vscode-shim   (rust-analyzer checks remotely, via .vscode/settings.json)\n  \
+         cargo live uninstall-vscode-shim\n\n\
          Configure .cargo/live.toml at the workspace root. See the README for\n\
-         the agent setup, VS Code integration, and the optional cargo PATH shim.",
+         the agent setup.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn workspace_root(cwd: &Path) -> Result<PathBuf> {
+    Ok(Metadata::load(&real_cargo()?, cwd)?
+        .workspace_root
+        .canonicalize()?)
 }
 
 fn real_cargo() -> Result<PathBuf> {
