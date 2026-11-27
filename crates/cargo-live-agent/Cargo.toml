@@ -4,12 +4,16 @@ description = "Remote build agent for cargo-live with a built-in SSH server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish = false
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
 blake3 = "1.8.8"
-cargo-live-proto = { path = "../cargo-live-proto" }
+cargo-live-proto.workspace = true
 clap = { version = "4.6.10", features = ["derive", "env"] }
 getrandom = "0.4.3"
 libc = "0.2.191"
