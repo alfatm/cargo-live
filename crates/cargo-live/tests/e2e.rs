@@ -4,10 +4,11 @@
 
 mod common;
 
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -523,4 +524,53 @@ fn clean_waits_for_a_busy_workspace_and_clean_all_skips_it() {
     };
     assert!(status.success());
     assert!(!ws.exists());
+}
+
+#[test]
+fn install_and_uninstall_shim() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let shim_dir = data.join("cargo-live/shim");
+    let live = |args: &[&str], path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cargo-live"))
+            .arg("live")
+            .args(args)
+            .env("XDG_DATA_HOME", &data)
+            .env("PATH", path)
+            .env("SHELL", "/bin/zsh")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let path = env::var("PATH").unwrap();
+
+    let output = live(&["install-shim"], &path);
+    assert_success(&output);
+    let exe = Path::new(env!("CARGO_BIN_EXE_cargo-live"))
+        .canonicalize()
+        .unwrap();
+    assert_eq!(fs::read_link(shim_dir.join("cargo")).unwrap(), exe);
+    assert!(
+        stderr(&output).contains("export PATH=\""),
+        "{}",
+        stderr(&output)
+    );
+
+    // With the shim first in PATH it reports that it is active.
+    let shimmed = format!("{}:{path}", shim_dir.display());
+    let output = live(&["install-shim"], &shimmed);
+    assert!(
+        stderr(&output).contains("already installed"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("first in PATH"),
+        "{}",
+        stderr(&output)
+    );
+
+    assert_success(&live(&["uninstall-shim"], &shimmed));
+    assert!(!shim_dir.exists());
+    assert!(live(&["install-shim", "extra"], &path).status.code() == Some(1));
 }

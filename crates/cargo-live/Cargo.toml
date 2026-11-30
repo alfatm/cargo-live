@@ -4,20 +4,24 @@ description = "Build Rust projects remotely and run their binaries locally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish = false
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
-blake3 = "1.8.7"
-cargo-live-proto = { path = "../cargo-live-proto" }
+blake3 = "1.8.8"
+cargo-live-proto.workspace = true
 libc = "0.2.191"
 rpassword = "7.5.5"
-russh = { version = "0.65.2", default-features = false, features = ["aws-lc-rs"] }
+russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["full"] }
-toml = "1.2.1"
+toml = "1.2.3"
 zeroize = "1.9.2"
 
 [dev-dependencies]

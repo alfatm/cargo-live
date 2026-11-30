@@ -349,14 +349,19 @@ ones by itself, see [Garbage collection](#garbage-collection).
 
 ### Transparent `cargo run` (shim)
 
-To opt in, put a symlink named `cargo` to `cargo-live` in a directory
-**before** the real Cargo in `PATH`:
+To opt in, install the shim:
 
 ```sh
-mkdir -p ~/.local/share/cargo-live/shim
-ln -s "$(command -v cargo-live)" ~/.local/share/cargo-live/shim/cargo
-export PATH="$HOME/.local/share/cargo-live/shim:$PATH"
+cargo live install-shim
 ```
+
+This creates a symlink named `cargo` to `cargo-live` in
+`$XDG_DATA_HOME/cargo-live/shim` (default `~/.local/share/cargo-live/shim`).
+The directory has to come **before** the real Cargo in `PATH`. The command
+checks this and, if needed, prints the line to add for your shell (`fish`,
+`zsh` or `bash`). Running it again after moving `cargo-live` updates the
+link. `cargo live uninstall-shim` removes the link; the `PATH` entry has to be
+removed by hand.
 
 In a workspace with `.cargo/live.toml`, `cargo run` and `cargo r` are then
 built remotely, including after Cargo's global options such as `+toolchain`,
@@ -368,17 +373,28 @@ Already running editors may need a restart to see the new `PATH`.
 
 ### VS Code and rust-analyzer
 
-To move **check-on-save** to the build host, add this to the workspace's
-`.vscode/settings.json`:
+To move **check-on-save** to the build host, run this in the workspace:
+
+```sh
+cargo live install-vscode-shim
+```
+
+It sets `rust-analyzer.check.overrideCommand` in the workspace root's
+`.vscode/settings.json` and keeps the other settings:
 
 ```json
 {
-  "rust-analyzer.check.overrideCommand": [
-    "cargo", "live", "check",
-    "--workspace", "--all-targets", "--message-format=json"
-  ]
+    "rust-analyzer.check.overrideCommand": [
+        "cargo", "live", "check",
+        "--workspace", "--all-targets", "--message-format=json"
+    ]
 }
 ```
+
+The file must be plain JSON. If it has comments or trailing commas, the
+command refuses to rewrite it and you add the setting by hand.
+`cargo live uninstall-vscode-shim` removes the setting again, and deletes the
+file if nothing else is left in it.
 
 `cargo-live` forwards Cargo's JSON on stdout and remaps remote source paths
 (including package ids) to the local workspace. If rust-analyzer cancels a

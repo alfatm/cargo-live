@@ -32,6 +32,10 @@ pub fn cache_dir() -> Result<PathBuf> {
     xdg_dir("XDG_CACHE_HOME", ".cache")
 }
 
+pub fn data_dir() -> Result<PathBuf> {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
 /// Writes `contents` to `path` atomically with mode 0600.
 pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
