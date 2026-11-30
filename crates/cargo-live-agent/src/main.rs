@@ -9,9 +9,11 @@ mod server;
 mod session;
 mod settings;
 mod tokens;
+mod workspaces;
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -93,8 +95,98 @@ fn run(cli: Cli) -> Result<()> {
             let mut file = TokenFile::load(&paths.tokens_file)?;
             file.revoke(&name)?;
             file.save(&paths.tokens_file)?;
-            eprintln!("revoked token {name:?}");
+            eprintln!("revoked token {name:?}; its workspaces are removed at the next GC pass");
             Ok(())
+        }
+        Command::Gc(args) => {
+            let (paths, ttl) = settings::gc_settings(&args)?;
+            let report = workspaces::gc(&paths.data_dir, &paths.tokens_file, ttl, args.dry_run);
+            let verb = if args.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            };
+            for r in &report.removed {
+                let size = cargo_live_proto::human_bytes(r.bytes);
+                println!("{verb} {} ({}, {size})", r.what, r.why);
+            }
+            for busy in &report.busy {
+                println!("skipped {busy}: in use");
+            }
+            for note in &report.notes {
+                eprintln!("note: {note}");
+            }
+            for error in &report.errors {
+                eprintln!("error: {error}");
+            }
+            println!("{}", report.summary(args.dry_run));
+            match report.errors.len() {
+                0 => Ok(()),
+                n => Err(format!("{n} errors").into()),
+            }
+        }
+        Command::Workspaces(common) => {
+            let paths = settings::paths(&common)?;
+            let list = workspaces::list(&paths.data_dir)?;
+            if list.is_empty() {
+                eprintln!("no workspaces in {}", paths.data_dir.display());
+                return Ok(());
+            }
+            let width = list.iter().map(|w| w.token.len()).max().unwrap_or(0).max(5);
+            println!(
+                "{:width$}  WORKSPACE     {:>10}  LAST USED             BUSY",
+                "TOKEN", "SIZE"
+            );
+            for w in &list {
+                println!(
+                    "{:width$}  {}  {:>10}  {:20}  {}",
+                    w.token,
+                    &w.id[..12],
+                    cargo_live_proto::human_bytes(w.bytes),
+                    w.last_used
+                        .map_or("-".into(), cargo_live_proto::cred::format_rfc3339),
+                    if w.busy { "yes" } else { "no" }
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+const GC_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Runs a GC pass at startup and then every [`GC_INTERVAL`].
+async fn gc_loop(settings: settings::Settings) {
+    let mut interval = tokio::time::interval(GC_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_notes = Vec::new();
+    loop {
+        interval.tick().await;
+        let paths = settings.paths.clone();
+        let ttl = settings.workspace_ttl;
+        let report = match tokio::task::spawn_blocking(move || {
+            workspaces::gc(&paths.data_dir, &paths.tokens_file, ttl, false)
+        })
+        .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                log!("workspace gc failed: {e}");
+                continue;
+            }
+        };
+        // Notes repeat on every pass; log them when they change.
+        if report.notes != last_notes {
+            for note in &report.notes {
+                log!("workspace gc: {note}");
+            }
+            last_notes = report.notes.clone();
+        }
+        if !report.removed.is_empty() || !report.errors.is_empty() {
+            log!("workspace gc: {}", report.summary(false));
+        }
+        for error in &report.errors {
+            log!("workspace gc: {error}");
         }
     }
 }
@@ -134,6 +226,14 @@ async fn serve(settings: settings::Settings) -> Result<()> {
             direct.join(", ")
         }
     );
+    match settings.workspace_ttl {
+        Some(ttl) => log!(
+            "workspaces unused for {} days are removed",
+            ttl.as_secs() / 86400
+        ),
+        None => log!("workspaces are never removed for being unused"),
+    }
+    tokio::spawn(gc_loop(settings.clone()));
     let config = server::ssh_config(key);
     let shared = Arc::new(server::Shared::new(settings, agent_exe));
     server::serve(shared, config, listener).await

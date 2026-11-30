@@ -100,10 +100,12 @@ fn main_impl() -> Result<i32> {
         Some("logout") => return logout(&args),
         Some("creds") => return creds_command(&cwd, &args),
         Some("net") => return net_command(&cwd, &args),
+        Some("clean") => return clean(&cwd, &args),
         _ => {
-            return Err(
-                error("supported commands: run, check, login, logout, creds, net, help").into(),
+            return Err(error(
+                "supported commands: run, check, login, logout, creds, net, clean, help",
             )
+            .into())
         }
     }
     let is_run = command == "run";
@@ -264,7 +266,7 @@ impl Job {
                 }
             }
         }
-        let workspace_id = sha256_hex(self.workspace.as_os_str().as_encoded_bytes());
+        let workspace_id = workspace_id(&self.workspace);
         let (source, physical) = remote.open(&workspace_id).await?;
         remote.send_credential_policy(self.policy.clone()).await?;
         remote.send_network_policy(self.network.clone()).await?;
@@ -306,13 +308,15 @@ impl Job {
             .run_target
             .ok_or_else(|| error("the agent did not report an executable"))?;
         // Keep remote target directories and binaries with the same name separate.
+        let cache = store::cache_dir()?;
         let cached = CachedBinary {
-            path: store::cache_dir()?
+            path: cache
                 .join(&workspace_id)
                 .join(sha256_hex(executable.as_bytes())),
         };
         remote.fetch(&executable, &cached).await?;
         remote.close().await;
+        store::gc_cache(&cache, &cache.join(&workspace_id));
         Ok(Outcome::Run {
             binary: cached.path,
             env,
@@ -321,17 +325,27 @@ impl Job {
     }
 }
 
+/// The remote workspace of the local workspace `root` (canonical path).
+fn workspace_id(root: &Path) -> String {
+    sha256_hex(root.as_os_str().as_encoded_bytes())
+}
+
+/// A pinned key for `url` from the current workspace, if it configures the
+/// same agent.
+fn pin_for(cwd: &Path, url: &AgentUrl) -> Option<String> {
+    Config::find(cwd)
+        .ok()
+        .flatten()
+        .filter(|(_, c)| c.url().ok().as_ref() == Some(url))
+        .and_then(|(_, c)| c.remote.host_key)
+}
+
 fn login(cwd: &Path, args: &[OsString]) -> Result<i32> {
     let [url] = args else {
         return Err(error("usage: cargo live login <host[:port]> (token on stdin)").into());
     };
     let url = AgentUrl::parse(url.to_str().ok_or_else(|| error("url must be UTF-8"))?)?;
-    // Honour a pinned key from the current workspace for the same agent.
-    let pin = Config::find(cwd)
-        .ok()
-        .flatten()
-        .filter(|(_, c)| c.url().ok().as_ref() == Some(&url))
-        .and_then(|(_, c)| c.remote.host_key);
+    let pin = pin_for(cwd, &url);
     let token = read_token(&url)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -412,22 +426,32 @@ impl ExplainContext {
     /// Connects to the agent, runs `f` on the session (a dry run: no
     /// workspace is opened) and closes it.
     fn session<T>(&self, f: impl AsyncFnOnce(&mut Remote) -> Result<T>) -> Result<T> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
-            let (mut remote, _) = Remote::connect(
-                &self.url,
-                self.config.remote.host_key.as_deref(),
-                &self.token,
-                None,
-            )
-            .await?;
-            let result = f(&mut remote).await;
-            remote.close().await;
-            result
-        })
+        session(
+            &self.url,
+            self.config.remote.host_key.as_deref(),
+            &self.token,
+            f,
+        )
     }
+}
+
+/// Connects to the agent, runs `f` on the session (no workspace is opened)
+/// and closes it.
+fn session<T>(
+    url: &AgentUrl,
+    pin: Option<&str>,
+    token: &str,
+    f: impl AsyncFnOnce(&mut Remote) -> Result<T>,
+) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let (mut remote, _) = Remote::connect(url, pin, token, None).await?;
+        let result = f(&mut remote).await;
+        remote.close().await;
+        result
+    })
 }
 
 /// The token for `url` (stored by `cargo live login`, or `CARGO_LIVE_TOKEN`).
@@ -499,6 +523,87 @@ fn net_command(cwd: &Path, args: &[OsString]) -> Result<i32> {
     Ok(0)
 }
 
+/// `cargo live clean [--dry-run]` deletes this workspace from the agent and
+/// its cached binaries; `--all` every workspace of the token on the agent
+/// and their cached binaries.
+fn clean(cwd: &Path, args: &[OsString]) -> Result<i32> {
+    const USAGE: &str = "usage: cargo live clean [--dry-run]                       (this workspace)\n       \
+                         cargo live clean --all [--dry-run] [<host[:port]>]   (all of your workspaces)";
+    let (mut all, mut dry_run, mut host) = (false, false, None);
+    for arg in args {
+        match arg.to_str() {
+            Some("--all") => all = true,
+            Some("--dry-run") => dry_run = true,
+            Some(a) if !a.starts_with('-') && host.is_none() => host = Some(a),
+            _ => return Err(error(USAGE).into()),
+        }
+    }
+    let (url, pin, id) = match host {
+        Some(_) if !all => return Err(error(USAGE).into()),
+        Some(host) => {
+            let url = AgentUrl::parse(host)?;
+            let pin = pin_for(cwd, &url);
+            (url, pin, None)
+        }
+        None => {
+            let (root, config) = Config::find(cwd)?.ok_or_else(|| {
+                error("no .cargo/live.toml found in the current directory or its parents")
+            })?;
+            let id = (!all).then(|| root.canonicalize().map(|r| workspace_id(&r)));
+            (config.url()?, config.remote.host_key, id.transpose()?)
+        }
+    };
+    let token = lookup_token(&url)?;
+    let stats = session(&url, pin.as_deref(), &token, async |remote| {
+        remote.remove(id.clone(), dry_run).await
+    })?;
+
+    let freed = remote::human_bytes(stats.bytes);
+    let (verb, freed) = match dry_run {
+        true => ("would remove", format!("{freed} would be freed")),
+        false => ("removed", format!("{freed} freed")),
+    };
+    match (stats.workspaces, &id) {
+        (0, _) if stats.bytes == 0 => eprintln!("cargo-live: nothing to remove on {url}"),
+        (1, Some(_)) => eprintln!("cargo-live: {verb} the workspace from {url} ({freed})"),
+        (n, _) => eprintln!("cargo-live: {verb} {n} workspaces from {url} ({freed})"),
+    }
+    if stats.busy > 0 {
+        eprintln!("cargo-live: skipped {} workspaces in use", stats.busy);
+    }
+    // Cached binaries of the workspaces removed on the agent (this one even
+    // if the agent had nothing), never those of other agents.
+    let cache = store::cache_dir()?;
+    let ids = match id {
+        Some(id) => vec![id],
+        None => stats.ids,
+    };
+    let local: Vec<PathBuf> = ids
+        .iter()
+        .filter(|id| cargo_live_proto::is_workspace_id(id))
+        .map(|id| cache.join(id))
+        .filter(|dir| dir.exists())
+        .collect();
+    for dir in &local {
+        if !dry_run {
+            std::fs::remove_dir_all(dir)?;
+        }
+    }
+    match &local[..] {
+        [] => {}
+        [dir] => eprintln!(
+            "cargo-live: {verb} the local binary cache {}",
+            dir.display()
+        ),
+        dirs => eprintln!(
+            "cargo-live: {verb} the local binary caches of {} workspaces in {}",
+            dirs.len(),
+            cache.display()
+        ),
+    }
+    Ok(0)
+}
+
 fn print_help() {
     println!(
         "cargo-live {}\n\n\
@@ -507,7 +612,9 @@ fn print_help() {
          cargo live login <host[:port]>   (reads the token from stdin)\n  \
          cargo live logout <host[:port]>\n  \
          cargo live creds explain <git|cargo|docker> <target>\n  \
-         cargo live net explain <host[:port]>\n\n\
+         cargo live net explain <host[:port]>\n  \
+         cargo live clean [--dry-run]   (this workspace, on the agent and locally)\n  \
+         cargo live clean --all [--dry-run] [<host[:port]>]\n\n\
          Configure .cargo/live.toml at the workspace root. See the README for\n\
          the agent setup, VS Code integration, and the optional cargo PATH shim.",
         env!("CARGO_PKG_VERSION")

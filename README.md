@@ -146,9 +146,11 @@ default:
 | `--lock-timeout SECS` | `CARGO_LIVE_AGENT_LOCK_TIMEOUT` | `lock_timeout` | `600` |
 | `--cargo PATH` | `CARGO_LIVE_AGENT_CARGO` | `cargo` | `cargo` from `PATH` |
 | `--network-direct GLOB,...` | `CARGO_LIVE_AGENT_NETWORK_DIRECT` | `[network] direct` | `["*"]` |
+| `--workspace-ttl-days N` | `CARGO_LIVE_AGENT_WORKSPACE_TTL_DAYS` | `workspace_ttl_days` | `30` |
 
 - The first four apply to every subcommand (`serve`, `token`,
-  `fingerprint`); the rest only to `serve`.
+  `fingerprint`, `gc`, `workspaces`); `workspace_ttl_days` to `serve` and
+  `gc`; the rest only to `serve`.
 - An explicit `--config` file must exist; the default one is optional.
   Unknown keys are errors. Relative paths in the file are relative to the
   file (a bare `cargo` name is looked up in `PATH`).
@@ -156,7 +158,9 @@ default:
   ("waiting for a free build slot"). `max_connections` limits open
   connections, authenticated or not; further connections are closed
   immediately and logged. `lock_timeout` is how long a build waits for a busy
-  workspace before failing.
+  workspace before failing. `workspace_ttl_days` is how long a workspace
+  is kept after its last build (`0`: forever), see
+  [Garbage collection](#garbage-collection).
 
 `agent.toml` also holds credential providers (`[[credentials]]`),
 per-token policies (`[tokens.<name>]`), see [Credentials](#credentials),
@@ -187,7 +191,8 @@ cargo-live-agent token revoke --name alice
 
 Tokens can be created and revoked while the server runs; each login attempt
 re-reads the tokens file. Revoking does not end connections that are already
-authenticated.
+authenticated. The workspaces of a revoked token are deleted at the next GC
+pass (see [Garbage collection](#garbage-collection)).
 
 The Ed25519 host key is generated on first start (or on first
 `fingerprint`). Give its fingerprint to clients to pin:
@@ -206,12 +211,53 @@ cargo-live-agent fingerprint      # prints it (generates the key if missing)
 <data_dir>/workspaces/<token>/<workspace-id>/
     source/   mirror of the local workspace, managed by the agent
     target/   Cargo target directory, kept for incremental builds
-    index, lock, tmp/, runner.json
+    index, lock, last_used, tmp/, runner.json
 ```
 
 `<workspace-id>` is the SHA-256 of the local workspace path. Keep
-`<data_dir>` on a persistent volume. To reclaim space, delete a token's or a
-workspace's directory while no build of it is running.
+`<data_dir>` on a persistent volume. The mtime of `last_used` records the
+workspace's last use (set when a build opens and closes it).
+
+### Garbage collection
+
+The agent deletes workspaces itself. `serve` runs a GC pass at startup and
+then every hour; each pass:
+
+- deletes the workspaces of tokens that are no longer in the tokens file
+  (revoked), and then their token directory. An existing tokens file without
+  tokens means every token was revoked; if the file is missing or
+  unreadable, this step is skipped and logged;
+- deletes workspaces whose last build ended more than `workspace_ttl_days`
+  (default 30) ago. Workspaces from agents before this feature (no
+  `last_used` yet) count as used at the first pass;
+- empties `tmp/` of the remaining workspaces (leftovers of a crash) and
+  deletes leftovers of interrupted removals (`<token>/.trash-*`);
+- skips workspaces in use: everything takes the workspace's lock (`flock`)
+  first, and a build that waits for a workspace being deleted gets a fresh
+  one. Unknown entries in `workspaces/` are left alone and logged.
+
+A pass logs one line when it removed something or failed. A workspace is
+deleted by renaming it away while holding its lock and then deleting it;
+symlinks inside it are never followed.
+
+To run a pass now (safe while the server runs), or to see what would be
+removed:
+
+```sh
+cargo-live-agent gc --dry-run                  # what would be removed, and the total
+cargo-live-agent gc [--workspace-ttl-days N]
+cargo-live-agent workspaces                    # token, workspace id, size, last use, in use
+docker exec cargo-live-agent cargo-live-agent workspaces
+docker compose exec agent cargo-live-agent gc --dry-run
+```
+
+```
+TOKEN  WORKSPACE           SIZE  LAST USED             BUSY
+alice  3f2a9c0d1e4b     1.2 GiB  2026-11-30T09:12:44Z  no
+```
+
+Clients delete their own workspaces with
+[`cargo live clean`](#cleaning-up).
 
 ## Client
 
@@ -271,7 +317,35 @@ cargo live check --workspace --all-targets
 Cargo options are forwarded to the remote Cargo. The program runs locally
 from your current directory; its exit code is cargo-live's exit code.
 Downloaded executables are cached in `$XDG_CACHE_HOME/cargo-live` (default
-`~/.cache/cargo-live`).
+`~/.cache/cargo-live`), one directory per workspace. After each download,
+`cargo live run` deletes the cached executables of workspaces not run for 30
+days and interrupted downloads older than a day.
+
+### Cleaning up
+
+```sh
+cargo live clean [--dry-run]                    # this workspace
+cargo live clean --all [--dry-run] [host[:port]] # all workspaces of your token
+```
+
+`cargo live clean` deletes the current workspace from the agent (source
+mirror and target directory) and its cached executables on your machine; the
+next build syncs everything again. If a build of the workspace is running,
+it waits for it ("waiting for remote workspace lock"). `--all` deletes every
+workspace of your token on the agent, skipping those in use, and their
+cached executables (those of other agents' workspaces stay); with
+`host[:port]` it works outside a workspace (the host key is checked against
+`known_hosts`, or the current workspace's pin for the same agent).
+`--dry-run` deletes nothing, on either side, never waits (a workspace in use
+is reported as skipped), and reports what would be freed:
+
+```
+cargo-live: removed the workspace from build-host:2222 (1.2 GiB freed)
+cargo-live: removed the local binary cache /home/me/.cache/cargo-live/3f2a...
+```
+
+A token can only delete its own workspaces. The agent also deletes unused
+ones by itself, see [Garbage collection](#garbage-collection).
 
 ### Transparent `cargo run` (shim)
 
@@ -997,7 +1071,7 @@ versions of both.
 This is an early prototype, not a complete replacement for Cargo:
 
 - Supported commands: `run` and `check` (plus `login`/`logout`,
-  `creds explain` and `net explain`). `build`,
+  `creds explain`, `net explain` and `clean`). `build`,
   `test`, `bench` and others are not forwarded.
 - `--target-dir` and `--manifest-path` are refused. For `run`,
   `--message-format` is refused, and cross-compilation (`--target`,
@@ -1010,8 +1084,8 @@ This is an early prototype, not a complete replacement for Cargo:
   directory (source paths and package ids are remapped).
 - Rust-analyzer's build scripts and proc macros still run locally.
 - No per-token disk quotas: source mirrors and target directories grow
-  without limit until deleted (see [Data layout](#data-layout)). Size the
-  volume accordingly or clean up periodically.
+  without limit until deleted (unused ones after `workspace_ttl_days`, see
+  [Garbage collection](#garbage-collection)). Size the volume accordingly.
 - Workspaces are identified by token and local path: two machines using the
   same token and the same workspace path share one remote workspace (and its
   lock).

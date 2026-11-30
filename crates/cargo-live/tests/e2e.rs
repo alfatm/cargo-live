@@ -272,11 +272,16 @@ fn runner_selects_default_run_among_multiple_binaries() {
 /// Starts `cargo live run` and returns it once a stderr line contains
 /// `marker`.
 fn spawn_until(project: &Project, marker: &str) -> Child {
+    spawn_live_until(project, &["run"], marker)
+}
+
+/// Starts `cargo live <args>` and returns it once a stderr line contains
+/// `marker`.
+fn spawn_live_until(project: &Project, args: &[&str], marker: &str) -> Child {
+    let mut full = vec!["live"];
+    full.extend_from_slice(args);
     let mut client = project
-        .command(
-            Path::new(env!("CARGO_BIN_EXE_cargo-live")),
-            &["live", "run"],
-        )
+        .command(Path::new(env!("CARGO_BIN_EXE_cargo-live")), &full)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -358,4 +363,164 @@ fn killing_the_client_mid_build_releases_the_lock() {
         "{}",
         agent.log()
     );
+}
+
+fn cache_dir(project: &Project) -> std::path::PathBuf {
+    let id = agent_workspace_id(project);
+    project.temp.path().join("cache/cargo-live").join(id)
+}
+
+fn agent_workspace_id(project: &Project) -> String {
+    let root = project.root.canonicalize().unwrap();
+    cargo_live_proto::sha256_hex(root.as_os_str().as_encoded_bytes())
+}
+
+#[test]
+fn clean_removes_the_remote_workspace_and_the_local_cache() {
+    let agent = Agent::start();
+    let project = Project::new(&agent);
+    assert_success(&project.live(&["run"]));
+    let ws = agent.workspace_dir(&project);
+    let cache = cache_dir(&project);
+    assert!(ws.join("source/src/main.rs").exists());
+    assert!(cache.is_dir());
+
+    let dry = project.live(&["clean", "--dry-run"]);
+    assert_success(&dry);
+    assert!(
+        stderr(&dry).contains("would remove the workspace from"),
+        "{}",
+        stderr(&dry)
+    );
+    assert!(ws.join("source/src/main.rs").exists() && cache.is_dir());
+
+    let clean = project.live(&["clean"]);
+    assert_success(&clean);
+    let err = stderr(&clean);
+    assert!(err.contains("removed the workspace from"), "{err}");
+    assert!(err.contains("freed"), "{err}");
+    assert!(!ws.exists(), "remote workspace still there");
+    assert!(!cache.exists(), "local cache still there");
+    assert!(
+        fs::read_dir(ws.parent().unwrap()).unwrap().next().is_none(),
+        "trash left behind"
+    );
+    let again = project.live(&["clean"]);
+    assert!(
+        stderr(&again).contains("nothing to remove on"),
+        "{}",
+        stderr(&again)
+    );
+
+    // The next run starts from scratch.
+    let run = project.live(&["run", "--", "fresh"]);
+    assert!(assert_success(&run).contains("|fresh|"));
+    let err = stderr(&run);
+    assert!(err.contains(": 3 files sent"), "{err}");
+    assert!(err.contains("downloading executable"), "{err}");
+    assert!(ws.join("source/src/main.rs").exists());
+}
+
+#[test]
+fn clean_all_removes_every_workspace_of_the_token() {
+    let agent = Agent::start();
+    let first = Project::new(&agent);
+    let mut second = Project::new(&agent);
+    // Share the client's config and cache directories.
+    second.env = vec![
+        (
+            "XDG_CONFIG_HOME".into(),
+            first.temp.path().join("config").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME".into(),
+            first.temp.path().join("cache").display().to_string(),
+        ),
+    ];
+    assert_success(&first.live(&["run"]));
+    assert_success(&second.live(&["run"]));
+    let (ws1, ws2) = (agent.workspace_dir(&first), agent.workspace_dir(&second));
+    assert!(ws1.exists() && ws2.exists());
+
+    let dry = first.live(&["clean", "--all", "--dry-run"]);
+    assert!(
+        stderr(&dry).contains("would remove 2 workspaces from"),
+        "{}",
+        stderr(&dry)
+    );
+    assert!(ws1.exists() && ws2.exists());
+
+    // Binaries cached for another agent's workspace stay.
+    let cache = first.temp.path().join("cache/cargo-live");
+    let cached = [&first, &second].map(|p| cache.join(agent_workspace_id(p)));
+    assert!(cached.iter().all(|d| d.is_dir()));
+    let unrelated = cache.join("ab".repeat(32));
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("bin"), "x").unwrap();
+
+    // Outside any project: the agent is named, its key known from earlier runs.
+    let outside = first
+        .command(
+            Path::new(env!("CARGO_BIN_EXE_cargo-live")),
+            &["live", "clean", "--all", &agent.addr],
+        )
+        .current_dir(first.temp.path())
+        .output()
+        .unwrap();
+    assert_success(&outside);
+    assert!(
+        stderr(&outside).contains("removed 2 workspaces from"),
+        "{}",
+        stderr(&outside)
+    );
+    assert!(
+        stderr(&outside).contains("removed the local binary caches of 2 workspaces"),
+        "{}",
+        stderr(&outside)
+    );
+    assert!(!ws1.exists() && !ws2.exists());
+    assert!(cached.iter().all(|d| !d.exists()));
+    assert!(unrelated.join("bin").exists());
+    // `clean <host>` without --all is refused.
+    assert!(!first.live(&["clean", &agent.addr]).status.success());
+}
+
+#[test]
+fn clean_waits_for_a_busy_workspace_and_clean_all_skips_it() {
+    let agent = Agent::start();
+    let project = Project::new(&agent);
+    fs::write(
+        project.root.join("build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(120)); }\n",
+    )
+    .unwrap();
+    let mut holder = spawn_until(&project, "Compiling fixture-app");
+    let ws = agent.workspace_dir(&project);
+
+    let all = project.live(&["clean", "--all"]);
+    assert_success(&all);
+    let err = stderr(&all);
+    assert!(err.contains("nothing to remove on"), "{err}");
+    assert!(err.contains("skipped 1 workspaces in use"), "{err}");
+    assert!(ws.join("source/build.rs").exists());
+    // A dry run does not wait either.
+    let dry = project.live(&["clean", "--dry-run"]);
+    let err = stderr(&dry);
+    assert!(err.contains("skipped 1 workspaces in use"), "{err}");
+    assert!(!err.contains("waiting"), "{err}");
+
+    let mut clean = spawn_live_until(&project, &["clean"], "waiting for remote workspace lock");
+    assert!(ws.exists(), "removed while busy");
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let status = loop {
+        if let Some(status) = clean.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "clean did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success());
+    assert!(!ws.exists());
 }

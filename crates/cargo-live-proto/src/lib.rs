@@ -30,7 +30,7 @@ pub use frame::{decode, encode, read_frame, write_frame, FrameError, FrameReader
 pub use path::{is_token_name, is_workspace_id, validate_relative_path, PathError};
 
 /// Bumped on every incompatible protocol change.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// The SSH exec/subsystem name the agent accepts.
 pub const CHANNEL_NAME: &str = "cargo-live";
 /// The SSH user name; the password is the API token.
@@ -87,6 +87,14 @@ pub enum ClientMsg {
     /// Dry run of the network decision for `destination`.
     NetExplain {
         destination: Destination,
+    },
+    /// Deletes the token's workspace `workspace_id`, or all of its
+    /// workspaces when `None`. Only allowed while no workspace is open.
+    /// A single busy workspace is waited for (`Waiting`); with `None`, busy
+    /// workspaces are skipped. Answered with `Removed`.
+    Remove {
+        workspace_id: Option<String>,
+        dry_run: bool,
     },
 }
 
@@ -148,6 +156,8 @@ pub enum AgentMsg {
     /// A network decision of the build's proxy, for the client's stderr
     /// line. May be interleaved with `Stdout`/`Stderr` during a build.
     NetEvent(NetEvent),
+    /// Answer to `ClientMsg::Remove`.
+    Removed(RemoveStats),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +181,18 @@ pub struct SyncStats {
     pub files_written: u64,
     pub bytes_written: u64,
     pub deleted: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveStats {
+    /// Workspaces removed (or that would be removed with `dry_run`).
+    pub workspaces: u64,
+    /// Disk usage freed (or that would be freed).
+    pub bytes: u64,
+    /// Workspaces skipped because a build holds them.
+    pub busy: u64,
+    /// Ids of the workspaces removed (or that would be removed).
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +261,22 @@ pub fn fingerprint(public_key_blob: &[u8]) -> String {
     )
 }
 
+/// A byte count for humans, e.g. `1.5 KiB`.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 /// Parses a dotted version such as `2.39` for comparison.
 pub fn parse_version(version: &str) -> Option<Vec<u32>> {
     version
@@ -273,5 +311,13 @@ mod tests {
         assert!(parse_version("2.31").unwrap() < parse_version("2.39").unwrap());
         assert!(parse_version("2.9").unwrap() < parse_version("2.10").unwrap());
         assert_eq!(parse_version("x"), None);
+    }
+
+    #[test]
+    fn formats_sizes() {
+        assert_eq!(human_bytes(10), "10 B");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(3 << 20), "3.0 MiB");
+        assert_eq!(human_bytes(5 << 40), "5.0 TiB");
     }
 }

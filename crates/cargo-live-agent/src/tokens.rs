@@ -43,14 +43,20 @@ pub fn hash_token(token: &str) -> String {
 }
 
 impl TokenFile {
+    /// A missing file has no tokens.
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_existing(path)?.unwrap_or_default())
+    }
+
+    /// `None` if the file does not exist.
+    pub fn load_existing(path: &Path) -> Result<Option<Self>> {
         match fs::read_to_string(path) {
             Ok(text) => {
                 let file: TokenFile = toml::from_str(&text)
                     .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-                Ok(file)
+                Ok(Some(file))
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("cannot read {}: {e}", path.display()).into()),
         }
     }

@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +226,46 @@ impl CachedBinary {
     }
 }
 
+/// Binaries of other workspaces unused for this long are removed.
+const CACHE_TTL: Duration = Duration::from_secs(30 * 86400);
+/// Downloads interrupted this long ago are removed.
+const PARTIAL_TTL: Duration = Duration::from_secs(86400);
+
+/// Best-effort cleanup of the binary cache `root` after a run from the
+/// workspace cached in `current`: marks `current` as used (its mtime, never
+/// the binaries' own, which the `.blake3` sidecars stamp), removes other
+/// workspaces unused for [`CACHE_TTL`] and interrupted downloads.
+pub fn gc_cache(root: &Path, current: &Path) {
+    let now = SystemTime::now();
+    if let Ok(dir) = fs::File::open(current) {
+        let _ = dir.set_modified(now);
+    }
+    let age = |md: &fs::Metadata| {
+        md.modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or_default()
+    };
+    let workspaces = fs::read_dir(root).into_iter().flatten().flatten();
+    for dir in workspaces.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let path = dir.path();
+        if path != current && dir.metadata().is_ok_and(|md| age(&md) > CACHE_TTL) {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        for file in fs::read_dir(&path).into_iter().flatten().flatten() {
+            let file = file.path();
+            // `<binary>.partial<pid>`, see `Remote::fetch`.
+            let partial = file
+                .extension()
+                .is_some_and(|e| e.as_encoded_bytes().starts_with(b"partial"));
+            if partial && fs::symlink_metadata(&file).is_ok_and(|md| age(&md) > PARTIAL_TTL) {
+                let _ = fs::remove_file(&file);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +332,36 @@ mod tests {
             cached.hash().unwrap(),
             blake3::hash(b"two!").to_hex().to_string()
         );
+    }
+
+    #[test]
+    fn cache_gc_keeps_recent_workspaces_and_binary_stamps() {
+        let root = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(40 * 86400);
+        let dir = |name: &str| {
+            let path = root.path().join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let set_mtime = |path: &Path, t: SystemTime| {
+            fs::File::open(path).unwrap().set_modified(t).unwrap();
+        };
+        let (current, recent, stale) = (dir("current"), dir("recent"), dir("stale"));
+        let binary = current.join("bin");
+        fs::write(&binary, "x").unwrap();
+        set_mtime(&binary, old);
+        let partial = recent.join("bin.partial42");
+        fs::write(&partial, "x").unwrap();
+        set_mtime(&partial, old);
+        let fresh_partial = recent.join("bin.partial43");
+        fs::write(&fresh_partial, "x").unwrap();
+        set_mtime(&current, old);
+        set_mtime(&stale, old);
+        gc_cache(root.path(), &current);
+        assert!(binary.exists() && !stale.exists());
+        assert!(!partial.exists() && fresh_partial.exists());
+        let mtime = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(mtime(&binary), old);
+        assert!(mtime(&current) > old);
     }
 }

@@ -1,8 +1,9 @@
 //! One `cargo-live` channel: handshake, workspace lock, sync, build, fetch.
 
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,15 +14,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use cargo_live_proto::cred::CredentialPolicy;
 use cargo_live_proto::{
-    is_token_name, is_workspace_id, write_frame, AgentMsg, ClientMsg, FrameReader, SyncStats,
-    WaitReason, Welcome, CHUNK_SIZE, PROTOCOL_VERSION,
+    is_token_name, is_workspace_id, write_frame, AgentMsg, ClientMsg, FrameReader, RemoveStats,
+    SyncStats, WaitReason, Welcome, CHUNK_SIZE, PROTOCOL_VERSION,
 };
 
 use crate::cred::CredSession;
 use crate::mirror;
 use crate::net::NetSession;
 use crate::server::Shared;
-use crate::{job, log, Result};
+use crate::{job, log, workspaces, Result};
 
 pub struct Workspace {
     pub source: PathBuf,
@@ -30,8 +31,16 @@ pub struct Workspace {
     pub index: PathBuf,
     pub runner_out: PathBuf,
     pub source_physical: PathBuf,
+    dir: PathBuf,
     /// Holds the exclusive workspace lock until the session ends.
     _lock: File,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // The last use, for the GC.
+        let _ = workspaces::touch(&self.dir);
+    }
 }
 
 pub struct Context {
@@ -212,48 +221,42 @@ impl Context {
                     let steps = self.net.explain(&destination);
                     write_frame(wr, &AgentMsg::ExplainResult { steps }).await?;
                 }
+                ClientMsg::Remove {
+                    workspace_id,
+                    dry_run,
+                } => {
+                    if self.workspace.is_some() {
+                        return Err("cannot remove workspaces while one is open".into());
+                    }
+                    let stats = self.remove(workspace_id, dry_run, rd, wr).await?;
+                    write_frame(wr, &AgentMsg::Removed(stats)).await?;
+                }
                 other => return Err(format!("unexpected message {}", msg_name(&other)).into()),
             }
         }
     }
 
-    async fn open<R, W>(&self, id: &str, rd: &mut FrameReader<R>, wr: &mut W) -> Result<Workspace>
+    /// Waits for the exclusive `lock`, announcing the wait once. The client
+    /// sends nothing while waiting: any message, EOF or error means it gave
+    /// up (or the connection dropped).
+    async fn wait_lock<R, W>(
+        &self,
+        lock: &File,
+        started: Instant,
+        announced: &mut bool,
+        rd: &mut FrameReader<R>,
+        wr: &mut W,
+    ) -> Result<()>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        if !is_workspace_id(id) {
-            return Err("invalid workspace id".into());
-        }
-        if !is_token_name(&self.token) {
-            return Err("invalid token name".into());
-        }
-        let workspaces = self.shared.settings.paths.data_dir.join("workspaces");
-        let token_dir = workspaces.join(&self.token);
-        let dir = token_dir.join(id);
-        fs::create_dir_all(&workspaces)?;
-        for d in [&workspaces, &token_dir, &dir] {
-            real_dir(d)?;
-        }
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(dir.join("lock"))
-            .map_err(|e| format!("cannot open workspace lock: {e}"))?;
-        let started = Instant::now();
-        let mut announced = false;
-        // The client sends nothing until `Opened`: any message, EOF or error
-        // while waiting means it gave up (or the connection dropped).
         loop {
             match lock.try_lock() {
-                Ok(()) => break,
+                Ok(()) => return Ok(()),
                 Err(fs::TryLockError::WouldBlock) => {
-                    if !announced {
-                        announced = true;
+                    if !*announced {
+                        *announced = true;
                         write_frame(
                             wr,
                             &AgentMsg::Waiting {
@@ -283,21 +286,44 @@ impl Context {
                 }
             }
         }
+    }
+
+    async fn open<R, W>(&self, id: &str, rd: &mut FrameReader<R>, wr: &mut W) -> Result<Workspace>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if !is_workspace_id(id) {
+            return Err("invalid workspace id".into());
+        }
+        if !is_token_name(&self.token) {
+            return Err("invalid token name".into());
+        }
+        let root = workspaces::root(&self.shared.settings.paths.data_dir);
+        let token_dir = root.join(&self.token);
+        let dir = token_dir.join(id);
+        fs::create_dir_all(&root)?;
+        let started = Instant::now();
+        let mut announced = false;
+        let lock = loop {
+            let lock = workspaces::create(&[&root, &token_dir], &dir)
+                .map_err(|e| format!("cannot open workspace lock: {e}"))?;
+            self.wait_lock(&lock, started, &mut announced, rd, wr)
+                .await?;
+            if workspaces::is_current(&lock, &dir)? {
+                break lock;
+            }
+            // Removed while we waited: start over with a new workspace.
+        };
+        workspaces::touch(&dir)?;
         let source = dir.join("source");
         let target = dir.join("target");
         let tmp = dir.join("tmp");
         for d in [&source, &target, &tmp] {
-            real_dir(d)?;
+            workspaces::real_dir(d)?;
         }
         // Leftovers of an interrupted sync.
-        for entry in fs::read_dir(&tmp)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        workspaces::empty_dir(&tmp, false, false)?;
         log!(
             "{} [{}]: opened workspace {}",
             self.peer,
@@ -311,7 +337,101 @@ impl Context {
             tmp,
             index: dir.join("index"),
             runner_out: dir.join("runner.json"),
+            dir,
             _lock: lock,
+        })
+    }
+
+    /// Deletes workspace `id` of the session's token (waiting for it if a
+    /// build holds it), or all of its workspaces that are not in use. Dry
+    /// runs never wait.
+    async fn remove<R, W>(
+        &self,
+        id: Option<String>,
+        dry_run: bool,
+        rd: &mut FrameReader<R>,
+        wr: &mut W,
+    ) -> Result<RemoveStats>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if !is_token_name(&self.token) {
+            return Err("invalid token name".into());
+        }
+        let (peer, token) = (self.peer, self.token.clone());
+        let data_dir = self.shared.settings.paths.data_dir.clone();
+        let Some(id) = id else {
+            let report = tokio::task::spawn_blocking(move || {
+                workspaces::remove_all(&data_dir, &token, dry_run)
+            })
+            .await?;
+            for note in &report.notes {
+                log!("{peer} [{}]: {note}", self.token);
+            }
+            if !report.errors.is_empty() {
+                let errors = report.errors.join("; ");
+                return Err(format!("could not remove every workspace: {errors}").into());
+            }
+            log!("{peer} [{}]: {}", self.token, report.summary(dry_run));
+            return Ok(RemoveStats {
+                workspaces: report.workspaces(),
+                bytes: report.bytes(),
+                busy: report.busy.len() as u64,
+                ids: report.ids(),
+            });
+        };
+        if !is_workspace_id(&id) {
+            return Err("invalid workspace id".into());
+        }
+        let dir = workspaces::root(&data_dir).join(&token).join(&id);
+        let outcome = if dry_run {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || workspaces::try_remove(&dir, true, &|_| true))
+                .await??
+        } else {
+            let started = Instant::now();
+            let mut announced = false;
+            loop {
+                // Nothing to wait for if the workspace does not exist (or
+                // was removed meanwhile).
+                let lock = match workspaces::open_lock(&dir, true) {
+                    Ok(lock) => lock,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        break workspaces::Outcome::Skipped
+                    }
+                    Err(e) => return Err(format!("cannot open workspace lock: {e}").into()),
+                };
+                self.wait_lock(&lock, started, &mut announced, rd, wr)
+                    .await?;
+                let dir = dir.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    workspaces::finish_remove(&dir, Some(lock), false, &|_| true)
+                })
+                .await??;
+                // Skipped: replaced while we waited; look again.
+                if outcome != workspaces::Outcome::Skipped {
+                    break outcome;
+                }
+            }
+        };
+        let would = if dry_run { "would remove" } else { "removed" };
+        let short = &id[..12];
+        Ok(match outcome {
+            workspaces::Outcome::Removed(bytes) => {
+                log!("{peer} [{token}]: {would} workspace {short} ({bytes} bytes)");
+                RemoveStats {
+                    workspaces: 1,
+                    bytes,
+                    busy: 0,
+                    ids: vec![id],
+                }
+            }
+            workspaces::Outcome::Busy => RemoveStats {
+                busy: 1,
+                ..Default::default()
+            },
+            workspaces::Outcome::Skipped => RemoveStats::default(),
         })
     }
 
@@ -456,19 +576,6 @@ pub fn checked_executable(target: &Path, executable: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Creates `dir` if needed and checks that it is a real directory.
-fn real_dir(dir: &Path) -> Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(md) if md.file_type().is_dir() => Ok(()),
-        Ok(_) => Err(format!("{} is not a real directory (symlink?)", dir.display()).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(dir)?;
-            real_dir(dir)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn path_string(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
@@ -489,6 +596,7 @@ fn msg_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::Explain { .. } => "Explain",
         ClientMsg::NetworkPolicy(_) => "NetworkPolicy",
         ClientMsg::NetExplain { .. } => "NetExplain",
+        ClientMsg::Remove { .. } => "Remove",
     }
 }
 
@@ -590,16 +698,5 @@ mod tests {
             policy.registries_config = vec![bad.into()];
             assert!(validate_policy(&policy).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn real_dir_refuses_symlinks() {
-        let temp = tempfile::tempdir().unwrap();
-        let elsewhere = temp.path().join("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
-        symlink(&elsewhere, temp.path().join("link")).unwrap();
-        assert!(real_dir(&temp.path().join("link")).is_err());
-        assert!(real_dir(&temp.path().join("new")).is_ok());
-        assert!(temp.path().join("new").is_dir());
     }
 }

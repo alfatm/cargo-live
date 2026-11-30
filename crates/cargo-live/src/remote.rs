@@ -13,9 +13,11 @@ use tokio::sync::mpsc;
 use cargo_live_proto::cred::{Credential, CredentialPolicy, ExplainStep, Scope};
 use cargo_live_proto::net::{Destination, NetworkPolicy};
 use cargo_live_proto::{
-    parse_version, write_frame, AgentMsg, BuildRequest, ClientMsg, Entry, FrameReader, SyncStats,
-    WaitReason, Welcome, CHUNK_SIZE, PROTOCOL_VERSION,
+    parse_version, write_frame, AgentMsg, BuildRequest, ClientMsg, Entry, FrameReader, RemoveStats,
+    SyncStats, WaitReason, Welcome, CHUNK_SIZE, PROTOCOL_VERSION,
 };
+
+pub use cargo_live_proto::human_bytes;
 
 use crate::config::AgentUrl;
 use crate::creds::resolve::ClientResolver;
@@ -139,6 +141,29 @@ impl Remote {
                     source_dir,
                     source_dir_physical,
                 } => return Ok((source_dir, source_dir_physical)),
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
+    /// Deletes the remote workspace `workspace_id` (waiting while a build
+    /// holds it), or all of the token's workspaces that are not in use.
+    pub async fn remove(
+        &mut self,
+        workspace_id: Option<String>,
+        dry_run: bool,
+    ) -> Result<RemoveStats> {
+        self.send(&ClientMsg::Remove {
+            workspace_id,
+            dry_run,
+        })
+        .await?;
+        loop {
+            match self.recv().await? {
+                AgentMsg::Waiting {
+                    reason: WaitReason::WorkspaceLock,
+                } => eprintln!("cargo-live: waiting for remote workspace lock"),
+                AgentMsg::Removed(stats) => return Ok(stats),
                 other => return Err(unexpected(&other)),
             }
         }
@@ -374,23 +399,9 @@ fn unexpected(msg: &AgentMsg) -> Box<dyn std::error::Error + Send + Sync> {
         AgentMsg::CredentialEvent(_) => "CredentialEvent",
         AgentMsg::ExplainResult { .. } => "ExplainResult",
         AgentMsg::NetEvent(_) => "NetEvent",
+        AgentMsg::Removed(_) => "Removed",
     };
     error(format!("protocol error: unexpected {name} from the agent")).into()
-}
-
-pub fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
 }
 
 /// Whether a binary built by the agent can run here. `Err` describes why
@@ -473,12 +484,5 @@ mod tests {
         ));
         let musl = "x86_64-unknown-linux-musl";
         assert_eq!(compat_check(&welcome(musl, None), musl, None), Ok(None));
-    }
-
-    #[test]
-    fn formats_sizes() {
-        assert_eq!(human_bytes(10), "10 B");
-        assert_eq!(human_bytes(1536), "1.5 KiB");
-        assert_eq!(human_bytes(3 << 20), "3.0 MiB");
     }
 }

@@ -39,6 +39,24 @@ pub enum Command {
     Token(TokenCommand),
     /// Print the host key fingerprint (generating the key if needed).
     Fingerprint(CommonArgs),
+    /// Remove unused workspaces, workspaces of revoked tokens and
+    /// leftovers now (`serve` does this hourly).
+    Gc(GcArgs),
+    /// List workspaces with their size, last use and whether one is in use.
+    Workspaces(CommonArgs),
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct GcArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+    /// Only report what would be removed.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Days after their last use when workspaces are removed, 0 for never
+    /// [default: 30]
+    #[arg(long, env = "CARGO_LIVE_AGENT_WORKSPACE_TTL_DAYS")]
+    pub workspace_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -102,6 +120,10 @@ pub struct ServeArgs {
     /// separate with commas, "" for none [default: *]
     #[arg(long, env = "CARGO_LIVE_AGENT_NETWORK_DIRECT", value_delimiter = ',')]
     pub network_direct: Option<Vec<String>>,
+    /// Days after their last use when workspaces are removed, 0 for never
+    /// [default: 30]
+    #[arg(long, env = "CARGO_LIVE_AGENT_WORKSPACE_TTL_DAYS")]
+    pub workspace_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -115,6 +137,7 @@ struct FileConfig {
     cargo: Option<PathBuf>,
     lock_timeout: Option<u64>,
     max_connections: Option<usize>,
+    workspace_ttl_days: Option<u64>,
     /// Credential providers (`[[credentials]]`).
     #[serde(default)]
     credentials: Vec<ProviderConfig>,
@@ -152,6 +175,8 @@ pub struct Settings {
     pub cargo: PathBuf,
     pub lock_timeout: Duration,
     pub max_connections: usize,
+    /// How long unused workspaces are kept (`None`: forever).
+    pub workspace_ttl: Option<Duration>,
     pub creds: Arc<AgentCreds>,
     /// `[network] direct`: destinations the build proxy may connect to
     /// from the agent itself (empty: none), parsed.
@@ -160,6 +185,15 @@ pub struct Settings {
 
 const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
+const DEFAULT_WORKSPACE_TTL_DAYS: u64 = 30;
+
+/// 0 days: never expire.
+fn workspace_ttl(flag: Option<u64>, file: &FileConfig) -> Option<Duration> {
+    let days = flag
+        .or(file.workspace_ttl_days)
+        .unwrap_or(DEFAULT_WORKSPACE_TTL_DAYS);
+    (days > 0).then(|| Duration::from_secs(days.saturating_mul(86400)))
+}
 
 fn load_file(common: &CommonArgs) -> Result<FileConfig> {
     let (path, explicit) = match &common.config {
@@ -234,6 +268,13 @@ pub fn paths(common: &CommonArgs) -> Result<Paths> {
     Ok(resolve_paths(common, &file))
 }
 
+/// Paths and the workspace TTL for `gc`.
+pub fn gc_settings(args: &GcArgs) -> Result<(Paths, Option<Duration>)> {
+    let file = load_file(&args.common)?;
+    let ttl = workspace_ttl(args.workspace_ttl_days, &file);
+    Ok((resolve_paths(&args.common, &file), ttl))
+}
+
 pub fn settings(args: &ServeArgs) -> Result<Settings> {
     let mut file = load_file(&args.common)?;
     let paths = resolve_paths(&args.common, &file);
@@ -254,6 +295,7 @@ pub fn settings(args: &ServeArgs) -> Result<Settings> {
         .collect();
     let network_direct = parse_patterns(&network_direct, None, "network direct")?;
     let settings = Settings {
+        workspace_ttl: workspace_ttl(args.workspace_ttl_days, &file),
         network_direct: Arc::new(network_direct),
         creds: Arc::new(creds),
         paths,
@@ -313,6 +355,7 @@ mod tests {
         assert_eq!(s.paths.host_key, dir.path().join("host_key"));
         assert_eq!(s.lock_timeout, Duration::from_secs(600));
         assert_eq!(s.max_connections, 7);
+        assert_eq!(s.workspace_ttl, Some(Duration::from_secs(30 * 86400)));
         args.max_connections = Some(3);
         assert_eq!(settings(&args).unwrap().max_connections, 3);
         args.max_connections = Some(0);
@@ -337,6 +380,17 @@ mod tests {
         args.network_direct = Some(vec!["h:0".into()]);
         assert!(settings(&args).is_err());
         args.network_direct = None;
+
+        fs::write(dir.path().join("agent.toml"), "workspace_ttl_days = 0\n").unwrap();
+        assert_eq!(settings(&args).unwrap().workspace_ttl, None);
+        args.workspace_ttl_days = Some(2);
+        let ttl = settings(&args).unwrap().workspace_ttl;
+        assert_eq!(ttl, Some(Duration::from_secs(2 * 86400)));
+        let gc = GcArgs {
+            common: args.common.clone(),
+            ..Default::default()
+        };
+        assert_eq!(gc_settings(&gc).unwrap().1, None);
 
         args.common.config = Some(dir.path().join("missing.toml"));
         assert!(settings(&args).is_err());
