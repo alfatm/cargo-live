@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/cargo-live-proto", "crates/cargo-live-agent", "crates/cargo-live"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -15,4 +15,4 @@ categories = ["development-tools::cargo-plugins", "development-tools::build-util
 [workspace.dependencies]
 # Client and agent must speak the same protocol version. Cargo cannot take this
 # version from workspace.package; `cargo set-version` or `cargo release` bump both.
-cargo-live-proto = { path = "crates/cargo-live-proto", version = "=0.2.0" }
+cargo-live-proto = { path = "crates/cargo-live-proto", version = "=0.3.0" }
